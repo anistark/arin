@@ -39,7 +39,17 @@ finished, so it is always how long the finished mark stays up.
 ## Invalidations
 
 Separately, the daemon pushes an `invalidated` whenever one of your marks goes away for a
-reason you did not ask for: `scroll`, `ttl`, `cleared`, or `display_change`.
+reason you did not ask for:
+
+| Reason | What happened |
+|---|---|
+| `scroll` | The content scrolled and the mark could not go with it, usually because it left the screen. A mark that follows a scroll sends nothing. |
+| `content_changed` | What was under the mark changed and no movement explains it: a video, a tab switch, a window in front, or a scroll too far to follow. Look at the screen again before placing the mark again. |
+| `ttl` | Its `ttl_ms` ran out. |
+| `cleared` | The user cleared it. |
+| `display_change` | Its display was removed or rearranged. |
+
+A newer daemon may send a reason that is not listed here, so treat an unknown one as "gone".
 
 These arrive when they happen rather than in answer to anything, so read until you see
 your own reply and set aside any `invalidated` you pass on the way. You are only ever told

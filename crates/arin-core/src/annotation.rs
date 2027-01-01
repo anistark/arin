@@ -36,6 +36,11 @@ pub struct Annotation {
     ///
     /// `None` means the mark appears at once. See [`crate::reveal`].
     pub reveal: Option<Reveal>,
+    /// What the content under the mark looks like since it last changed in place.
+    ///
+    /// Beside the anchor's own record rather than over it, because a hover ends and the
+    /// content goes back to how it was.
+    restyled: Option<Fingerprint>,
 }
 
 impl Annotation {
@@ -50,6 +55,7 @@ impl Annotation {
             ttl: None,
             color: contrast::DEFAULT,
             reveal: None,
+            restyled: None,
         }
     }
 
@@ -129,6 +135,19 @@ impl Annotation {
             .content_hash
             .as_deref()
             .and_then(Fingerprint::parse)
+    }
+
+    /// Record a new look for the same content.
+    pub fn restyle(&mut self, now: Option<Fingerprint>) {
+        self.restyled = now;
+    }
+
+    /// Whether this is the content the mark was drawn on, in either of its known looks.
+    ///
+    /// Always true of a mark with nothing recorded, which has nothing to disagree with.
+    pub fn recognises(&self, now: &Fingerprint) -> bool {
+        self.fingerprint().is_none_or(|drawn| drawn.matches(now))
+            || self.restyled.as_ref().is_some_and(|look| look.matches(now))
     }
 
     /// Move by a logical offset, following content that shifted underneath.

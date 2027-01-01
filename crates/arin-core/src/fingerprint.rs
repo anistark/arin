@@ -15,13 +15,12 @@
 //!
 //! # Why the bar is set so low
 //!
-//! The overlay is in the frame. A capture taken while a mark is on screen contains that
-//! mark, so a fingerprint recorded before it was drawn and one measured after are
-//! comparing partly different pixels, and the difference is the daemon's own ink. A text
-//! box covers its whole anchor and an orb a good part of one.
+//! [`Fingerprint::matches`] asks only that a *minority* of samples disagree. Some will on
+//! content that did travel: a scroll lands between pixels, and a caret or a hover changes
+//! part of a region without replacing it. On macOS the mark itself is not among the reasons,
+//! because the capture leaves Arin's own windows out.
 //!
-//! Rather than pretend that away, [`Fingerprint::matches`] asks only that a *minority* of
-//! samples disagree. That is enough for the failure being guarded against, which is not
+//! That is enough for the failure being guarded against, which is not
 //! subtle: a mark left behind by a partial scroll is looking at unrelated content and
 //! disagrees almost everywhere. Distinguishing a button from the same button one line
 //! lower is not something this is being asked to do.

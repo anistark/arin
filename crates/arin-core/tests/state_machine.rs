@@ -1110,6 +1110,8 @@ struct PageCapture {
     frozen: f64,
     /// Changing this replaces the page outright rather than moving it.
     edition: Mutex<i32>,
+    /// A rectangle drawn darker, as a hover would.
+    hovered: Mutex<Option<LogicalRect>>,
 }
 
 const PAGE_SCALE: f64 = 0.25;
@@ -1120,6 +1122,7 @@ impl PageCapture {
             scrolled: Mutex::new(0.0),
             frozen: 0.0,
             edition: Mutex::new(0),
+            hovered: Mutex::new(None),
         }
     }
 
@@ -1133,6 +1136,10 @@ impl PageCapture {
 
     fn scroll_to(&self, points: f64) {
         *self.scrolled.lock().unwrap() = points;
+    }
+
+    fn hover(&self, over: Option<LogicalRect>) {
+        *self.hovered.lock().unwrap() = over;
     }
 
     fn replace_page(&self) {
@@ -1159,6 +1166,13 @@ impl Capture for PageCapture {
         let shift = (*self.scrolled.lock().unwrap() * PAGE_SCALE).round() as i32;
         let frozen = (self.frozen * PAGE_SCALE).round() as i32;
         let edition = *self.edition.lock().unwrap();
+        let hovered = *self.hovered.lock().unwrap();
+        let is_hovered = |x: usize, y: usize| {
+            let (x, y) = (x as f64 / PAGE_SCALE, y as f64 / PAGE_SCALE);
+            hovered.is_some_and(|r| {
+                (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)
+            })
+        };
 
         let mut pixels = vec![0u8; width * height * 4];
         for y in 0..height {
@@ -1170,7 +1184,10 @@ impl Capture for PageCapture {
                 y as i32 - shift
             };
             for x in 0..width {
-                let v = Self::ink(x as i32, source, edition);
+                let mut v = Self::ink(x as i32, source, edition);
+                if is_hovered(x, y) {
+                    v /= 2;
+                }
                 let idx = (y * width + x) * 4;
                 pixels[idx] = v;
                 pixels[idx + 1] = v;
@@ -1321,7 +1338,143 @@ async fn a_mark_carried_off_the_display_is_dropped() {
 
     assert!(followed.moved.is_empty());
     assert_eq!(followed.invalidated.len(), 1);
+    assert_eq!(
+        followed.invalidated[0].reason,
+        InvalidationReason::ContentChanged,
+        "a scroll too far to measure cannot honestly be called one"
+    );
     assert_eq!(daemon.annotation_count(), 0);
+}
+
+/// A white page with a few words scrolling inside a bordered pane, whose border stays put.
+fn sparse_page(scrolled: i32) -> Frame {
+    let (width, height) = (432usize, 279usize);
+    let mut pixels = vec![250u8; width * height * 4];
+    for line in 0..10 {
+        for x in 60..170i32 {
+            for row in 0..4 {
+                let y = 15 + line * 26 + row - scrolled;
+                if PageCapture::ink(x / 3, line, 0) < 50 && (79..161).contains(&y) {
+                    let idx = (y as usize * width + x as usize) * 4;
+                    pixels[idx..idx + 3].fill(150);
+                }
+            }
+        }
+    }
+    for y in 76..164 {
+        for x in 40..190 {
+            if !(79..161).contains(&y) || !(43..187).contains(&x) {
+                let idx = (y * width + x) * 4;
+                pixels[idx..idx + 3].fill(40);
+            }
+        }
+    }
+    Frame {
+        display: DISPLAY,
+        scale: 2.0,
+        logical_size: [1728.0, 1117.0],
+        width: width as u32,
+        height: height as u32,
+        pixels: pixels.into(),
+    }
+}
+
+/// A mark over a mostly blank page used to be left behind, because the strongest thing near
+/// it was a border that had not moved.
+#[tokio::test]
+async fn a_mark_on_a_sparse_page_is_not_left_behind() {
+    let renderer = Arc::new(FakeRenderer::default());
+    let config = Config {
+        adaptive_color: false,
+        ..Config::with_socket_path("/tmp/arin-test.sock")
+    };
+    let daemon = Arc::new(Daemon::new(
+        config,
+        renderer.clone(),
+        Arc::new(PageCapture::new()),
+    ));
+    let mut conn = started(daemon.clone()).await;
+    let mark = LogicalRect::new(232.0, 400.0, 460.0, 160.0);
+    let id = drew(&mut conn, Highlight::over(mark, DISPLAY)).await;
+
+    let followed = daemon.follow_movement(DISPLAY, &sparse_page(0), &sparse_page(17));
+
+    assert_eq!(followed.moved, vec![id.clone()]);
+    let moved_to = anchor_of(&renderer, &id).y;
+    assert!(
+        (moved_to - 332.0).abs() <= 8.0,
+        "expected the mark to follow its words up to about 332, got {moved_to}"
+    );
+}
+
+#[tokio::test]
+async fn a_hover_under_a_mark_leaves_it_up() {
+    let page = Arc::new(PageCapture::new());
+    let (daemon, _) = daemon_on(page.clone());
+    let mut conn = started(daemon.clone()).await;
+    let button = LogicalRect::new(400.0, 400.0, 240.0, 80.0);
+    let id = drew(&mut conn, Highlight::over(button, DISPLAY)).await;
+    let mut watcher = ScrollWatcher::new(daemon.clone());
+    settle(&mut watcher);
+
+    page.hover(Some(button));
+    assert!(watcher.tick().is_empty(), "the hover dropped the mark");
+    assert!(
+        watcher.tick().is_empty(),
+        "the mark went while the hover stayed"
+    );
+    page.hover(None);
+    assert!(
+        watcher.tick().is_empty(),
+        "the mark went as the hover ended"
+    );
+
+    page.hover(Some(button));
+    assert!(watcher.tick().is_empty());
+    page.hover(None);
+    page.replace_page();
+    let gone = watcher.tick();
+    assert_eq!(gone.len(), 1, "a replaced page must still drop the mark");
+    assert_eq!(gone[0].annotation_id, Some(id));
+    assert_eq!(gone[0].reason, InvalidationReason::ContentChanged);
+}
+
+/// The watcher does not compare frames just after the daemon draws, so a page that changed
+/// then leaves two identical captures and only the record made at drawing to say so.
+#[tokio::test]
+async fn a_change_before_the_first_comparison_still_drops_the_mark() {
+    let page = Arc::new(PageCapture::new());
+    let (daemon, _) = daemon_on(page.clone());
+    let mut conn = started(daemon.clone()).await;
+    let button = LogicalRect::new(400.0, 400.0, 240.0, 80.0);
+    drew(&mut conn, Highlight::over(button, DISPLAY)).await;
+
+    page.hover(Some(LogicalRect::new(0.0, 0.0, 1728.0, 1117.0)));
+    let now = daemon.capture_backend().capture(DISPLAY).unwrap();
+    let followed = daemon.follow_movement(DISPLAY, &now, &now);
+
+    assert_eq!(followed.invalidated.len(), 1);
+}
+
+#[tokio::test]
+async fn a_mark_measured_leaving_the_display_is_dropped_as_a_scroll() {
+    let page = Arc::new(PageCapture::new());
+    let (daemon, _) = daemon_on(page.clone());
+    let mut conn = started(daemon.clone()).await;
+    drew(
+        &mut conn,
+        Highlight::over(LogicalRect::new(200.0, 8.0, 340.0, 40.0), DISPLAY),
+    )
+    .await;
+
+    let before = daemon.capture_backend().capture(DISPLAY).unwrap();
+    page.scroll_to(-72.0);
+    let after = daemon.capture_backend().capture(DISPLAY).unwrap();
+    let followed = daemon.follow_movement(DISPLAY, &before, &after);
+
+    assert!(followed.moved.is_empty());
+    assert_eq!(followed.invalidated.len(), 1);
+    assert_eq!(followed.invalidated[0].reason, InvalidationReason::Scroll);
 }
 
 /// When nothing explains what changed, the 0.1 behaviour is what is left.
@@ -1341,6 +1494,7 @@ async fn a_page_replaced_outright_still_invalidates_everything() {
     .await
     .unwrap();
 
+    let mut listener = daemon.subscribe();
     let mut watcher = ScrollWatcher::new(Arc::clone(&daemon));
     settle(&mut watcher);
 
@@ -1352,6 +1506,15 @@ async fn a_page_replaced_outright_still_invalidates_everything() {
         2,
         "content that changed without moving leaves nowhere honest to put a mark"
     );
+    for event in &invalidated {
+        assert_eq!(
+            event.reason,
+            InvalidationReason::ContentChanged,
+            "nothing scrolled, so the client must not be told it did"
+        );
+        let announced = listener.try_recv().expect("each drop is announced");
+        assert_eq!(announced.event.reason, InvalidationReason::ContentChanged);
+    }
     assert_eq!(daemon.annotation_count(), 0);
 }
 

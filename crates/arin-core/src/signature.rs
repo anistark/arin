@@ -46,6 +46,10 @@
 //! one axis can say, [`reconcile`] decides what the two of them say together, and every
 //! rule in both answers the same question: is a shift genuinely the explanation for what
 //! changed, or merely the least bad one?
+//!
+//! Profiles can still agree on an offset nothing moved by, since some offset between two
+//! unrelated pictures is always the best one. So [`borne_out`] has the last word, by
+//! looking for the pixels that changed in the place the shift says they went.
 
 use crate::traits::{Frame, luminance};
 use arin_protocol::LogicalRect;
@@ -130,6 +134,68 @@ const DECISIVE: f64 = 1.02;
 /// done by [`shift_along`] requiring two scorers that fail differently to arrive at the
 /// same place.
 const WORTH_MOVING: f64 = 1.02;
+
+/// How well the pixels that changed must correlate with where a movement says they went.
+///
+/// Chosen on rendered pages, photographs and generated video at the 512 pixel capture the
+/// daemon works from, not on the recorded corpus. Over 4,432 scenes where something moved or
+/// was replaced, this and the peak test in [`borne_out`] kept 1,020 of 1,023 correctly
+/// followed scrolls and cut marks carried to the wrong place from 541 to 60. Real scrolls mostly score above 0.75,
+/// and unrelated pages rarely reach 0.5.
+const BORNE_OUT: f64 = 0.6;
+
+/// How far to either side of a movement to look for a better one, in pixels.
+///
+/// Just past the single pixel of slack that quantising a scroll to whole pixels needs.
+const PEAK_RADIUS: i32 = 3;
+
+/// What share of the pixels under a mark must change before it is worth asking where they
+/// went.
+///
+/// Keeps a mark on a toolbar from being carried off by the page scrolling beside it.
+const DISTURBED: f64 = 0.02;
+
+/// How much better a movement found in the changes must do than staying put.
+///
+/// What tells a scroll from a video playing in place. Scrolled text has nothing to do with
+/// whatever replaced it, while one frame of a video looks much like the next.
+const OVER_STAYING: f64 = 0.3;
+
+/// How much better it must do than any offset that is not next to it.
+///
+/// Chosen with [`OVER_STAYING`] on the scenes described at [`BORNE_OUT`].
+const OVER_RIVALS: f64 = 0.1;
+
+/// Most changed pixels to search with. Enough for a stable answer, few enough that trying
+/// every offset in [`SEARCH`] stays cheap.
+const SEARCH_PIXELS: usize = 4096;
+
+/// The band around a mark that says how far a change reached, in logical points outside it.
+///
+/// Starts clear of a button or a row a little larger than its mark.
+const SURROUNDINGS: (f64, f64) = (24.0, 72.0);
+
+/// The most of that band that may change for the change to be about the mark alone.
+///
+/// Chosen with [`OUTLINES_LOST`] and [`OUTLINES_KEPT`] on the scenes at [`BORNE_OUT`]. A
+/// hover across a whole row reaches a quarter of it. Replaced content mostly changes more.
+const LOCAL: f64 = 0.25;
+
+/// The most of the pixels under a mark that may lose an outline, for marks over content with
+/// too few of them for a share to mean much.
+const OUTLINES_LOST: f64 = 0.01;
+
+/// What share of the outlines that changed must still be there.
+const OUTLINES_KEPT: f64 = 0.8;
+
+/// Fewest outline pixels that can vouch for a change no movement explains.
+const OUTLINES_NEEDED: usize = 16;
+
+/// The gradient that counts as an outline rather than a shade.
+const OUTLINE: f64 = 12.0;
+
+/// Fewest changed pixels a movement can be judged on.
+const FEWEST_CHANGED: usize = 8;
 
 /// How far a movement must carry before it is worth redrawing for, in logical points.
 const NEGLIGIBLE: f64 = 1.0;
@@ -251,8 +317,7 @@ impl Signature {
 /// only one of them is any use to a mark sitting in that window.
 ///
 /// The region is expected to be generous around the mark rather than tight to it. See
-/// [`crate::daemon`] for how it is sized, and why the mark's own ink inside it is left to
-/// be outvoted rather than masked out.
+/// [`crate::daemon`] for how it is sized.
 pub fn shift_within(before: &Frame, after: &Frame, region: LogicalRect) -> Option<Shift> {
     if before.width != after.width || before.height != after.height {
         tracing::debug!(
@@ -270,15 +335,7 @@ pub fn shift_within(before: &Frame, after: &Frame, region: LogicalRect) -> Optio
     // How far to hunt, in this frame's pixels. Captures arrive downscaled, so this is a
     // much smaller number than it looks: on a 1512 point display captured 512 wide, four
     // hundred points is a hundred and thirty five pixels.
-    let [logical_width, logical_height] = after.logical_size;
-    let grow = |logical: f64, pixels: u32| {
-        if logical <= 0.0 {
-            return 0;
-        }
-        ((SEARCH / logical) * f64::from(pixels)).round().max(0.0) as usize
-    };
-    let grow_x = grow(logical_width, after.width);
-    let grow_y = grow(logical_height, after.height);
+    let (grow_x, grow_y) = search_reach(after);
 
     // Each axis widens only along itself, because the strips have to line up: strip three
     // of the template and strip three of the window must be the same columns of the
@@ -309,10 +366,315 @@ pub fn shift_within(before: &Frame, after: &Frame, region: LogicalRect) -> Optio
     let (bands_down, bands_across) = reconcile(down, across)?;
 
     let Area { x0, y0, x1, y1 } = area;
+    let (wide, high) = (x1 - x0, y1 - y0);
+    let to_whole = |bands: i32, along: usize| {
+        to_logical(bands, along.min(PROFILE_BANDS), along as f64).round() as i32
+    };
+    let moved = (to_whole(bands_across, wide), to_whole(bands_down, high));
+    if moved != (0, 0) && !borne_out(&changed_pixels(before, after, area), after, moved) {
+        return None;
+    }
+
     Some(Shift {
-        dx: to_logical(bands_across, (x1 - x0).min(PROFILE_BANDS), region.width),
-        dy: to_logical(bands_down, (y1 - y0).min(PROFILE_BANDS), region.height),
+        dx: to_logical(bands_across, wide.min(PROFILE_BANDS), region.width),
+        dy: to_logical(bands_down, high.min(PROFILE_BANDS), region.height),
     })
+}
+
+/// Whether the pixels of a region went where a movement says they did.
+///
+/// The profiles that propose a movement average the region down to a few hundred numbers
+/// per axis, and measure each axis without knowing what the other said. This checks the
+/// two together against the pixels themselves, and only against the ones that changed:
+/// whatever stayed put says nothing about a movement and would dilute one that is wrong.
+///
+/// Two things have to hold:
+///
+/// 1. The changed pixels correlate with what is at their destination. A tab switch or a
+///    window raised over the region offers a best offset like anything else does, and
+///    nothing of the old content is there.
+/// 2. No offset a little further out does better. Soft content resembles itself from some
+///    way off, so a wrong answer near the truth can correlate well, but only the truth is
+///    a peak. This is what catches a diagonal movement measured on one axis.
+fn borne_out(changed: &[Changed], after: &Frame, moved: (i32, i32)) -> bool {
+    let here = best_around(changed, after, moved, 1);
+    // The centre of this one is already counted above, so it can only tie.
+    let around = best_around(changed, after, moved, PEAK_RADIUS);
+
+    // A tie is allowed: content uniform along one axis looks the same wherever it sits on
+    // that axis. The slack only absorbs rounding between two sums over the same values.
+    let held = here >= BORNE_OUT && around <= here + 1e-6;
+    tracing::debug!(
+        ?moved,
+        here,
+        around,
+        held,
+        "checked a movement against the pixels"
+    );
+    held
+}
+
+/// The movement behind what changed under a mark that [`shift_within`] called still.
+///
+/// The profiles average in everything that did not move. A window's border, a toolbar or the
+/// window behind can be the strongest thing in the region, so beside a sparse page it outvotes
+/// the scroll and the mark is left behind. Searching with only the pixels that changed
+/// leaves it out.
+///
+/// A second opinion rather than a replacement, and only ever about a vertical scroll. An
+/// offset to the side is searched so that it can win and be turned down: on the scenes at
+/// [`BORNE_OUT`] those were text selections, and Dock icons taken for their neighbours.
+///
+/// It also needs a clear answer, so this is `None` unless something under the mark itself
+/// changed and one offset explains it far better than staying put or going anywhere else.
+/// A caret, a hover or a video playing in place gives no such answer.
+pub fn shift_of_changes(
+    before: &Frame,
+    after: &Frame,
+    region: LogicalRect,
+    mark: LogicalRect,
+) -> Option<Shift> {
+    if before.width != after.width || before.height != after.height {
+        return None;
+    }
+    let (area, under) = (to_pixels(after, region)?, to_pixels(after, mark)?);
+    let disturbed = changed_pixels(before, after, under).len();
+    if (disturbed as f64) < under.pixels() as f64 * DISTURBED {
+        return None;
+    }
+
+    let changed = changed_pixels(before, after, area);
+    let sample: Vec<Changed> = changed
+        .iter()
+        .step_by(changed.len().div_ceil(SEARCH_PIXELS).max(1))
+        .copied()
+        .collect();
+    let (reach_x, reach_y) = search_reach(after);
+    let (reach_x, reach_y) = (reach_x as i32, reach_y as i32);
+    let scored: Vec<((i32, i32), f64)> = (-reach_x..=reach_x)
+        .map(|dx| (dx, 0))
+        .chain((-reach_y..=reach_y).map(|dy| (0, dy)))
+        .filter(|offset| *offset != (0, 0))
+        .filter_map(|offset| Some((offset, correlation(&sample, after, offset)?)))
+        .collect();
+
+    let (moved, score) = scored.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    if moved.0 != 0 || moved.1.abs() <= NEIGHBOURHOOD {
+        return None;
+    }
+    let rival = scored
+        .iter()
+        .filter(|((dx, dy), _)| (dx - moved.0).abs().max((dy - moved.1).abs()) > PEAK_RADIUS)
+        .map(|(_, score)| *score)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let staying = best_around(&changed, after, (0, 0), 1);
+    tracing::debug!(
+        ?moved,
+        score,
+        rival,
+        staying,
+        "searched for where the changes went"
+    );
+    if score < rival + OVER_RIVALS
+        || score < staying + OVER_STAYING
+        || !borne_out(&changed, after, moved)
+    {
+        return None;
+    }
+
+    let [logical_width, logical_height] = after.logical_size;
+    Some(Shift {
+        dx: to_logical(moved.0, after.width as usize, logical_width),
+        dy: to_logical(moved.1, after.height as usize, logical_height),
+    })
+}
+
+/// Whether what changed under a mark is the same content wearing a different look.
+///
+/// A hover, a selection, a caret or a few typed letters. Two things tell those from content
+/// that was replaced. The change stays around the mark, where a page, a tab or a window
+/// takes its surroundings with it. And the outlines under the mark are still there, lighter,
+/// darker or inverted, where new content has outlines of its own.
+///
+/// `still` is whether [`shift_within`] measured the surroundings as not moving. When it
+/// could not say, outlines have to vouch for the content: a mark over a blank patch has
+/// none, and a blank patch says nothing about what came or went.
+///
+/// `false` when nothing under the mark changed. That is not evidence of anything: what the
+/// mark was drawn on may have gone before the earlier of the two frames was taken.
+pub fn changed_in_place(before: &Frame, after: &Frame, mark: LogicalRect, still: bool) -> bool {
+    if before.width != after.width || before.height != after.height {
+        return false;
+    }
+    let (near, far) = SURROUNDINGS;
+    let (Some(under), Some(inner), Some(outer)) = (
+        to_pixels(after, mark),
+        to_pixels(after, grown(mark, near)),
+        to_pixels(after, grown(mark, far)),
+    ) else {
+        return false;
+    };
+
+    let changed = changed_pixels(before, after, under);
+    if changed.is_empty() {
+        return false;
+    }
+
+    let around = outer.pixels().saturating_sub(inner.pixels());
+    let reached = changed_pixels(before, after, outer)
+        .iter()
+        .filter(|pixel| !inner.contains(pixel))
+        .count();
+    let spread = reached as f64 / around.max(1) as f64;
+
+    let (mut outlines, mut lost) = (0usize, 0usize);
+    for &Changed { x, y, .. } in &changed {
+        let (Some(was), Some(now)) = (gradient(before, x, y), gradient(after, x, y)) else {
+            continue;
+        };
+        if was.0.hypot(was.1) <= OUTLINE {
+            continue;
+        }
+        outlines += 1;
+        if !same_outline(was, now) {
+            lost += 1;
+        }
+    }
+    let kept = (outlines - lost) as f64 >= outlines as f64 * OUTLINES_KEPT;
+    let recognisable = if still {
+        kept || lost as f64 <= under.pixels() as f64 * OUTLINES_LOST
+    } else {
+        kept && outlines >= OUTLINES_NEEDED
+    };
+
+    let held = spread <= LOCAL && recognisable;
+    tracing::debug!(
+        spread,
+        outlines,
+        lost,
+        still,
+        held,
+        "checked whether a change was in place"
+    );
+    held
+}
+
+/// Whether two gradients follow the same outline, in either direction.
+///
+/// Either, because a selection can turn dark text on light into light text on dark.
+fn same_outline(was: (f64, f64), now: (f64, f64)) -> bool {
+    /// How closely the two must line up, as a cosine.
+    const ALIGNED: f64 = 0.8;
+    /// How much of its strength an outline may lose to a tint.
+    const FAINTEST: f64 = 0.3;
+    let (was_strength, now_strength) = (was.0.hypot(was.1), now.0.hypot(now.1));
+    let along = (was.0 * now.0 + was.1 * now.1).abs();
+    now_strength > was_strength * FAINTEST && along > was_strength * now_strength * ALIGNED
+}
+
+/// How brightness changes across and down at one pixel, or `None` at the frame's edge.
+fn gradient(frame: &Frame, x: i32, y: i32) -> Option<(f64, f64)> {
+    let between = |a: Option<u8>, b: Option<u8>| Some(f64::from(b?) - f64::from(a?));
+    Some((
+        between(brightness(frame, x - 1, y), brightness(frame, x + 1, y))?,
+        between(brightness(frame, x, y - 1), brightness(frame, x, y + 1))?,
+    ))
+}
+
+/// A rectangle with a margin added on every side.
+fn grown(rect: LogicalRect, by: f64) -> LogicalRect {
+    LogicalRect::new(
+        rect.x - by,
+        rect.y - by,
+        rect.width + by * 2.0,
+        rect.height + by * 2.0,
+    )
+}
+
+/// How far [`SEARCH`] reaches in a frame's own pixels, across and down.
+fn search_reach(frame: &Frame) -> (usize, usize) {
+    let reach = |logical: f64, pixels: u32| {
+        if logical <= 0.0 {
+            return 0;
+        }
+        ((SEARCH / logical) * f64::from(pixels)).round().max(0.0) as usize
+    };
+    let [width, height] = frame.logical_size;
+    (reach(width, frame.width), reach(height, frame.height))
+}
+
+/// A pixel that differs between two frames, and what it was in the earlier one.
+#[derive(Debug, Clone, Copy)]
+struct Changed {
+    x: i32,
+    y: i32,
+    was: u8,
+}
+
+/// Every pixel of an area that changed by more than compositor noise.
+fn changed_pixels(before: &Frame, after: &Frame, area: Area) -> Vec<Changed> {
+    (area.y0..area.y1)
+        .flat_map(|y| (area.x0..area.x1).map(move |x| (x as i32, y as i32)))
+        .filter_map(|(x, y)| {
+            let was = brightness(before, x, y)?;
+            let now = brightness(after, x, y)?;
+            let differs = (i16::from(was) - i16::from(now)).abs() > SAMPLE_TOLERANCE;
+            differs.then_some(Changed { x, y, was })
+        })
+        .collect()
+}
+
+/// The best correlation at an offset or at the eight `step` pixels away from it.
+fn best_around(changed: &[Changed], after: &Frame, (dx, dy): (i32, i32), step: i32) -> f64 {
+    let steps = [-step, 0, step];
+    steps
+        .iter()
+        .flat_map(|oy| steps.iter().map(move |ox| (dx + ox, dy + oy)))
+        .filter_map(|offset| correlation(changed, after, offset))
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// Correlation of pixels from an earlier frame with a later one, moved by an offset.
+///
+/// Correlation rather than a difference, so that faint text and stark text are held to the
+/// same bar. `None` when more than half of them would land off the frame, or when either
+/// side is flat and there is nothing to correlate.
+fn correlation(pixels: &[Changed], after: &Frame, (dx, dy): (i32, i32)) -> Option<f64> {
+    let (mut n, mut was_sum, mut now_sum) = (0u64, 0u64, 0u64);
+    let (mut was_squares, mut now_squares, mut products) = (0u64, 0u64, 0u64);
+    for &Changed { x, y, was } in pixels {
+        let Some(now) = brightness(after, x + dx, y + dy) else {
+            continue;
+        };
+        let (was, now) = (u64::from(was), u64::from(now));
+        n += 1;
+        was_sum += was;
+        now_sum += now;
+        was_squares += was * was;
+        now_squares += now * now;
+        products += was * now;
+    }
+    if (n as usize) < FEWEST_CHANGED || (n as usize) * 2 < pixels.len() {
+        return None;
+    }
+
+    let n = n as f64;
+    let (was_mean, now_mean) = (was_sum as f64 / n, now_sum as f64 / n);
+    let covariance = products as f64 / n - was_mean * now_mean;
+    let was_variance = was_squares as f64 / n - was_mean * was_mean;
+    let now_variance = now_squares as f64 / n - now_mean * now_mean;
+    let scale = (was_variance * now_variance).sqrt();
+    (scale > f64::EPSILON).then_some(covariance / scale)
+}
+
+/// Brightness of one pixel, or `None` off the frame.
+fn brightness(frame: &Frame, x: i32, y: i32) -> Option<u8> {
+    let (x, y) = (usize::try_from(x).ok()?, usize::try_from(y).ok()?);
+    if x >= frame.width as usize || y >= frame.height as usize {
+        return None;
+    }
+    let idx = (y * frame.width as usize + x) * 4;
+    frame.pixels.get(idx..idx + 4).map(luminance)
 }
 
 /// A rectangle of a frame, in that frame's own pixels.
@@ -322,6 +684,17 @@ struct Area {
     y0: usize,
     x1: usize,
     y1: usize,
+}
+
+impl Area {
+    fn pixels(&self) -> usize {
+        (self.x1 - self.x0) * (self.y1 - self.y0)
+    }
+
+    fn contains(&self, pixel: &Changed) -> bool {
+        let (x, y) = (pixel.x as usize, pixel.y as usize);
+        (self.x0..self.x1).contains(&x) && (self.y0..self.y1).contains(&y)
+    }
 }
 
 /// Where a logical rectangle lands in a frame's pixels.
@@ -940,6 +1313,265 @@ pub(crate) mod tests {
             shift.is_negligible(),
             "a split region must not commit to one side, got {shift:?}"
         );
+    }
+
+    /// Content with structure in both axes at a scale a downscaled capture keeps.
+    fn mottled(edition: i32, offset: (i32, i32)) -> Vec<u8> {
+        let (width, height) = (512usize, 320usize);
+        let mut pixels = vec![255u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let cell = (
+                    (x as i32 + offset.0).div_euclid(5),
+                    (y as i32 + offset.1).div_euclid(4),
+                );
+                let v = noise(cell.0 * 131 + cell.1 * 7919 + edition * 104_729);
+                let idx = (y * width + x) * 4;
+                pixels[idx..idx + 3].fill(v);
+            }
+        }
+        pixels
+    }
+
+    /// Two unrelated pages always have some least bad offset between them, and the profiles
+    /// alone name one often enough to matter: a tab switch carried marks hundreds of points.
+    #[test]
+    fn unrelated_content_is_never_a_movement() {
+        let region = LogicalRect::new(120.0, 80.0, 200.0, 140.0);
+        for edition in 0..40 {
+            let before = frame(mottled(edition, (0, 0)), 512, 320);
+            let after = frame(mottled(edition + 1000, (0, 0)), 512, 320);
+            let shift = shift_within(&before, &after, region);
+            assert!(
+                shift.is_none_or(|s| s.is_negligible()),
+                "edition {edition} was carried by {shift:?} onto a different page"
+            );
+        }
+    }
+
+    #[test]
+    fn a_movement_the_pixels_bear_out_is_followed() {
+        let before = frame(mottled(1, (0, 0)), 512, 320);
+        let after = frame(mottled(1, (0, 24)), 512, 320);
+        let region = LogicalRect::new(120.0, 80.0, 200.0, 140.0);
+        let shift = shift_within(&before, &after, region).expect("a plain scroll");
+        assert!(
+            (shift.dy + 24.0).abs() <= 1.0 && shift.dx.abs() <= 1.0,
+            "expected about 24 points up, got {shift:?}"
+        );
+    }
+
+    /// Half an answer is a wrong answer. Content that moved diagonally and was measured on
+    /// one axis alone lands beside its content, and scores better a little further over.
+    #[test]
+    fn an_offset_that_is_not_a_peak_is_refused() {
+        let before = frame(smooth((0, 0)), 512, 320);
+        let after = frame(smooth((9, 24)), 512, 320);
+        let area = Area {
+            x0: 120,
+            y0: 80,
+            x1: 320,
+            y1: 220,
+        };
+        let changed = changed_pixels(&before, &after, area);
+        assert!(borne_out(&changed, &after, (-9, -24)));
+        assert!(
+            !borne_out(&changed, &after, (0, -24)),
+            "the sideways half of the movement is missing"
+        );
+    }
+
+    /// A few words scrolling inside a bordered pane on an otherwise blank page.
+    ///
+    /// The border stays put, and with words this sparse it is most of what there is to see.
+    fn sparse_page(scrolled: i32) -> Vec<u8> {
+        let (width, height) = (512usize, 320usize);
+        let mut pixels = vec![250u8; width * height * 4];
+        for line in 0..12 {
+            for x in 150..300i32 {
+                for row in 0..4 {
+                    let y = 20 + line * 26 + row - scrolled;
+                    if noise(x / 3 + line * 977) < 50 && (93..197).contains(&y) {
+                        let idx = (y as usize * width + x as usize) * 4;
+                        pixels[idx..idx + 3].fill(150);
+                    }
+                }
+            }
+        }
+        for (x, y, w, h) in [
+            (110, 90, 230, 3),
+            (110, 197, 230, 3),
+            (110, 90, 3, 110),
+            (337, 90, 3, 110),
+        ] {
+            block(&mut pixels, 512, (x, y, w, h));
+        }
+        pixels
+    }
+
+    /// A mark around some words of [`sparse_page`], and what the daemon measures around it.
+    const SPARSE_MARK: LogicalRect = LogicalRect {
+        x: 140.0,
+        y: 120.0,
+        width: 170.0,
+        height: 50.0,
+    };
+    const SPARSE_REGION: LogicalRect = LogicalRect {
+        x: 100.0,
+        y: 80.0,
+        width: 250.0,
+        height: 130.0,
+    };
+
+    /// The failure this exists for: what stood still outvotes the page under the mark, so the
+    /// profiles call it still and the mark is left behind.
+    #[test]
+    fn a_scroll_outvoted_by_what_stood_still_is_still_found() {
+        let before = frame(sparse_page(0), 512, 320);
+        let after = frame(sparse_page(11), 512, 320);
+
+        let profiled = shift_within(&before, &after, SPARSE_REGION);
+        assert!(
+            profiled.is_some_and(|s| s.is_negligible()),
+            "the profiles are expected to miss this one, got {profiled:?}"
+        );
+        let found = shift_of_changes(&before, &after, SPARSE_REGION, SPARSE_MARK)
+            .expect("the words under the mark all moved together");
+        assert!(
+            (found.dy + 11.0).abs() <= 1.0 && found.dx.abs() < 1.0,
+            "expected about 11 points up, got {found:?}"
+        );
+    }
+
+    /// A toolbar beside a scrolling page: plenty moved nearby and nothing under the mark did.
+    #[test]
+    fn a_scroll_beside_a_mark_is_not_its_own() {
+        let before = frame(split_page(100, 0), 512, 320);
+        let after = frame(split_page(100, 16), 512, 320);
+        let mark = LogicalRect::new(100.0, 30.0, 200.0, 40.0);
+        let region = LogicalRect::new(40.0, 0.0, 320.0, 190.0);
+        assert_eq!(shift_of_changes(&before, &after, region, mark), None);
+    }
+
+    /// Typing, a hover, a spinner: something changed under the mark and nothing travelled.
+    #[test]
+    fn a_change_in_place_is_not_a_movement() {
+        let base = sparse_page(0);
+
+        let mut typed = base.clone();
+        block(&mut typed, 512, (200, 140, 8, 10));
+        let mut hovered = base.clone();
+        for y in 123..167 {
+            for x in 143..307 {
+                let idx = (y * 512 + x) * 4;
+                for byte in &mut hovered[idx..idx + 3] {
+                    *byte = (u32::from(*byte) * 4 / 5) as u8;
+                }
+            }
+        }
+
+        let before = frame(base, 512, 320);
+        for (what, pixels) in [("typing", typed), ("a hover", hovered)] {
+            let after = frame(pixels, 512, 320);
+            assert_eq!(
+                shift_of_changes(&before, &after, SPARSE_REGION, SPARSE_MARK),
+                None,
+                "{what} must not move a mark"
+            );
+        }
+    }
+
+    /// [`sparse_page`] with the brightness inside a rectangle passed through `look`.
+    fn restyled(rect: (usize, usize, usize, usize), look: impl Fn(u8) -> u8) -> Frame {
+        let mut pixels = sparse_page(0);
+        let (left, top, width, height) = rect;
+        for y in top..top + height {
+            for x in left..left + width {
+                let idx = (y * 512 + x) * 4;
+                let now = look(pixels[idx]);
+                pixels[idx..idx + 3].fill(now);
+            }
+        }
+        frame(pixels, 512, 320)
+    }
+
+    #[test]
+    fn a_new_look_for_the_same_content_is_in_place() {
+        let before = frame(sparse_page(0), 512, 320);
+        let inside = (143, 123, 164, 44);
+        let mut typed = sparse_page(0);
+        block(&mut typed, 512, (200, 140, 8, 6));
+        for (what, after) in [
+            (
+                "a hover",
+                restyled(inside, |v| (u32::from(v) * 4 / 5) as u8),
+            ),
+            (
+                "a hover along the row",
+                restyled((0, 116, 512, 58), |v| v.saturating_sub(30)),
+            ),
+            ("an inverted selection", restyled(inside, |v| 255 - v)),
+            ("typing", frame(typed, 512, 320)),
+        ] {
+            assert!(
+                changed_in_place(&before, &after, SPARSE_MARK, true),
+                "{what}"
+            );
+        }
+    }
+
+    /// Over a blank patch there is nothing to recognise, so the surroundings have to have
+    /// been measured as still.
+    #[test]
+    fn a_change_no_movement_explains_needs_outlines_to_vouch_for_it() {
+        let inside = (143, 123, 164, 44);
+        let words = (
+            frame(sparse_page(0), 512, 320),
+            restyled(inside, |v| 255 - v),
+        );
+        assert!(changed_in_place(&words.0, &words.1, SPARSE_MARK, false));
+
+        let blank = (restyled(inside, |_| 250), restyled(inside, |_| 200));
+        assert!(changed_in_place(&blank.0, &blank.1, SPARSE_MARK, true));
+        assert!(!changed_in_place(&blank.0, &blank.1, SPARSE_MARK, false));
+    }
+
+    #[test]
+    fn replaced_content_is_not_in_place() {
+        let before = frame(sparse_page(0), 512, 320);
+        let inside = (143, 123, 164, 44);
+        for (what, after) in [
+            ("nothing changed", frame(sparse_page(0), 512, 320)),
+            ("the words went", restyled(inside, |_| 250)),
+            (
+                "the whole screen changed",
+                restyled((0, 0, 512, 320), |v| 255 - v),
+            ),
+            ("the page scrolled", frame(sparse_page(13), 512, 320)),
+        ] {
+            assert!(
+                !changed_in_place(&before, &after, SPARSE_MARK, true),
+                "{what}"
+            );
+        }
+    }
+
+    /// Soft gradients, which correlate with themselves well away from the right offset.
+    fn smooth(offset: (i32, i32)) -> Vec<u8> {
+        let (width, height) = (512usize, 320usize);
+        let mut pixels = vec![255u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let (u, v) = (
+                    f64::from(x as i32 + offset.0),
+                    f64::from(y as i32 + offset.1),
+                );
+                let wave = (u / 17.0).sin() + (v / 23.0).cos() + ((u + v) / 31.0).sin();
+                let idx = (y * width + x) * 4;
+                pixels[idx..idx + 3].fill((128.0 + wave * 40.0) as u8);
+            }
+        }
+        pixels
     }
 
     #[test]

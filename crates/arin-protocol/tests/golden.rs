@@ -336,6 +336,17 @@ mod daemon_to_client {
     }
 
     #[test]
+    fn invalidated_by_a_change_in_place() {
+        let msg: Envelope<DaemonMessage> = round_trip(
+            r#"{"v":"0.2","type":"invalidated","annotation_id":"a_7f3","reason":"content_changed"}"#,
+        );
+        let DaemonMessage::Invalidated(inv) = &msg.body else {
+            panic!("wrong variant: {:?}", msg.body);
+        };
+        assert_eq!(inv.reason, InvalidationReason::ContentChanged);
+    }
+
+    #[test]
     fn error() {
         let msg: Envelope<DaemonMessage> = round_trip(
             r#"{"v":"0.2","type":"error","code":"no_resolver","msg":"query form requires a configured resolver"}"#,
