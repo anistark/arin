@@ -11,7 +11,7 @@
 
 use arin_core::fingerprint::Fingerprint;
 use arin_core::record::{Recording, replay};
-use arin_core::signature::shift_within;
+use arin_core::signature::{shift_of_changes, shift_within};
 use arin_core::traits::{Frame, luminance};
 use arin_protocol::LogicalRect;
 use std::path::Path;
@@ -163,6 +163,11 @@ fn end_to_end(cases: &[Case]) {
                 still_lost += 1;
             }
             continue;
+        };
+        let shift = if shift.is_negligible() {
+            shift_of_changes(before, after, case.region, case.anchor).unwrap_or(shift)
+        } else {
+            shift
         };
         // Within a few points of the truth is a mark that landed on its content.
         let close = (shift.dx - truth.0).abs() <= 12.0 && (shift.dy - truth.1).abs() <= 12.0;

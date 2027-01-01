@@ -66,6 +66,12 @@ is a format.
 - **Marks no longer jump to the wrong place when something other than a scroll changes the
   screen.** A tab switch, a window raised over a mark or the Dock moving could carry it
   hundreds of points away. Arin now drops a mark it cannot place.
+- **Marks over sparse pages keep up with a scroll.** Anything nearby that did not move, such
+  as a border or the window behind, could hide the scroll, so the mark stayed put while its
+  content moved away.
+- **A hover, a selection or typing under a mark mostly leaves it up.** Any of them could
+  take the mark down. A strong highlight over dense text still can, and so does content that
+  really was replaced.
 - **A new drop reason, `content_changed`.** Marks over a playing video, a switched tab or a
   covered window used to be reported as `scroll`. A client that checks for `scroll` to
   decide whether to draw again should check for both.
@@ -176,8 +182,26 @@ is a format.
   to correlate at 0.6 or better with where the movement says they went, and no offset three
   pixels further out to do better. The second part catches a diagonal movement measured on
   one axis. Measured on rendered pages, photographs and generated video rather than on
-  recorded screens: over four runs of about 1100 scenes, marks carried to the wrong place
-  fell from 441 to 61 and 837 of 844 correctly followed scrolls were kept. Part of #14.
+  recorded screens: over 4,432 scenes where something moved or was replaced, marks carried
+  to the wrong place fell from 541 to 60 and 1,020 of 1,023 correctly followed scrolls were
+  kept. Part of #14.
+- **A mark is no longer left behind because something beside it stood still.** A window's
+  border, a toolbar or the window behind could outweigh the scroll in the averaged profiles,
+  and the measurement came back as no movement. `signature::shift_of_changes` now looks again
+  when something under a still mark changed, using only the pixels that changed. It acts on a
+  vertical scroll alone, and only when that beats staying put and every other offset clearly.
+  On the same generated scenes, with changes in place added, scrolls followed correctly rose
+  from 1,020 to 1,173 and marks left over changed content fell from 210 to 78. Wrong moves
+  went from 61 to 80, most of them where content was swapped or restyled in place.
+- **A mark stays up when its content only changes its look.** A mark that did not match the
+  record made when it was drawn was dropped, and a hover tint is enough for that.
+  `signature::changed_in_place` now asks two things first: whether the change stayed around
+  the mark, and whether the outlines under it survived, lighter, darker or inverted. The new
+  look is kept beside the original record, so neither the next tick nor the end of the hover
+  drops the mark. On generated scenes 412 of 510 such drops are now avoided, and 1 of 1,579
+  drops over scrolled, covered or replaced windows, tabs, video and the Dock is. Content
+  swapped or erased exactly under a mark, with nothing around it changing, is now missed in 5
+  of the 47 scenes that used to catch it.
 - **`InvalidationReason::ContentChanged`,** `content_changed` on the wire, for a mark dropped
   with no movement to explain it. `scroll` now means the content was measured moving. It is
   additive on the wire, and a match over the enum in Rust needs a new arm.

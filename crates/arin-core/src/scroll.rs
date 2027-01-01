@@ -38,9 +38,10 @@ pub struct ScrollWatcher {
     baselines: HashMap<DisplayId, Frame>,
     /// The daemon's render generation as of the last comparison.
     ///
-    /// Capture includes the overlay, so a frame taken after the daemon drew differs from
-    /// the one before it for reasons that have nothing to do with the user. When this
-    /// moves, the next capture becomes a fresh baseline instead of a comparison.
+    /// A backend whose capture includes the overlay returns a frame that differs from the one
+    /// before it once the daemon has drawn, for reasons that have nothing to do with the user.
+    /// So when this moves, the next capture becomes a fresh baseline instead of a comparison.
+    /// The macOS backend leaves the overlay out, which makes this insurance there.
     generation: u64,
     /// Ticks to keep re-baselining after the daemon draws.
     ///
@@ -135,7 +136,7 @@ impl ScrollWatcher {
 
             // A capture takes long enough that the daemon can draw part way through
             // one. The generation is checked again here because a frame straddling a
-            // draw contains an overlay the baseline does not, and comparing the two
+            // draw can contain an overlay the baseline does not, and comparing the two
             // blames the user for a change the daemon made.
             let drew_during_capture = self.daemon.render_generation() != generation;
 

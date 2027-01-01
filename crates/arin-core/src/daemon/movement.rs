@@ -30,11 +30,9 @@ const CONTEXT: f64 = 120.0;
 
 /// The patch of screen a mark's movement is measured against.
 ///
-/// The mark's own ink is inside it and is left there rather than masked out. The overlay
-/// is in the frame, so between two ticks the mark has not moved and votes for an offset of
-/// zero against content that may have scrolled. Masking it would leave holes in the profile
-/// that vote for zero exactly as loudly, so it is cheaper to let the surrounding content
-/// outvote it and let the residual carry the disagreement.
+/// It can take in things that do not scroll, such as a border or the window behind, and
+/// those vote for an offset of zero. The content usually outvotes them. Where it does not,
+/// [`crate::signature::shift_of_changes`] is there to catch it.
 fn neighbourhood(anchor: LogicalRect, display: [f64; 2]) -> LogicalRect {
     // Fixed, not proportional to the mark. A margin that scaled with a six hundred point
     // highlight would cover a laptop display, which is the display-wide measurement this
@@ -177,10 +175,16 @@ impl Daemon {
 
         let mut moving: Vec<Annotation> = Vec::new();
         let mut doomed: Vec<(AnnotationId, SessionId, InvalidationReason)> = Vec::new();
+        let mut restyled: Vec<(AnnotationId, Option<Fingerprint>)> = Vec::new();
         for annotation in watched {
-            let around = neighbourhood(annotation.anchor.screen_rect, info.logical_size);
+            let mark = annotation.anchor.screen_rect;
+            let around = neighbourhood(mark, info.logical_size);
             tracing::debug!(id = %annotation.id, ?around, "measuring what moved under a mark");
             let Some(shift) = crate::signature::shift_within(before, after, around) else {
+                if crate::signature::changed_in_place(before, after, mark, false) {
+                    restyled.push((annotation.id.clone(), Fingerprint::of(after, mark)));
+                    continue;
+                }
                 // Something changed here that no movement explains, so there is nowhere
                 // honest to put this mark. The rest of the display is unaffected.
                 doomed.push((
@@ -190,20 +194,28 @@ impl Daemon {
                 ));
                 continue;
             };
+            let shift = if shift.is_negligible() {
+                crate::signature::shift_of_changes(before, after, around, mark).unwrap_or(shift)
+            } else {
+                shift
+            };
             let mut candidate = annotation.clone();
             candidate.translate(shift);
 
             let on_screen = candidate.is_on_screen(info.logical_size);
-            let recognised = match candidate.fingerprint() {
-                Some(recorded) => Fingerprint::of(after, candidate.anchor.screen_rect)
-                    .is_none_or(|now| recorded.matches(&now)),
-                None => true,
-            };
+            let now = Fingerprint::of(after, candidate.anchor.screen_rect);
+            let recognised = now.as_ref().is_none_or(|now| candidate.recognises(now));
 
             // Checked even when nothing was measured to move. A region split between a
             // still part and a scrolling one settles on zero, so the mark most in need of
             // this check is the one that reported no movement.
             if !recognised {
+                if shift.is_negligible()
+                    && crate::signature::changed_in_place(before, after, mark, true)
+                {
+                    restyled.push((annotation.id.clone(), now));
+                    continue;
+                }
                 tracing::debug!(
                     id = %annotation.id,
                     dx = shift.dx,
@@ -244,6 +256,15 @@ impl Daemon {
                     annotation.session.clone(),
                     InvalidationReason::Scroll,
                 ));
+            }
+        }
+
+        if !restyled.is_empty() {
+            let mut state = self.state.lock().expect("state lock");
+            for (id, now) in restyled {
+                if let Some(slot) = state.annotations.get_mut(&id) {
+                    slot.restyle(now);
+                }
             }
         }
 
