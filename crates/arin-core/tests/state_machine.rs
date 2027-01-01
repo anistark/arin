@@ -1321,7 +1321,33 @@ async fn a_mark_carried_off_the_display_is_dropped() {
 
     assert!(followed.moved.is_empty());
     assert_eq!(followed.invalidated.len(), 1);
+    assert_eq!(
+        followed.invalidated[0].reason,
+        InvalidationReason::ContentChanged,
+        "a scroll too far to measure cannot honestly be called one"
+    );
     assert_eq!(daemon.annotation_count(), 0);
+}
+
+#[tokio::test]
+async fn a_mark_measured_leaving_the_display_is_dropped_as_a_scroll() {
+    let page = Arc::new(PageCapture::new());
+    let (daemon, _) = daemon_on(page.clone());
+    let mut conn = started(daemon.clone()).await;
+    drew(
+        &mut conn,
+        Highlight::over(LogicalRect::new(200.0, 8.0, 340.0, 40.0), DISPLAY),
+    )
+    .await;
+
+    let before = daemon.capture_backend().capture(DISPLAY).unwrap();
+    page.scroll_to(-72.0);
+    let after = daemon.capture_backend().capture(DISPLAY).unwrap();
+    let followed = daemon.follow_movement(DISPLAY, &before, &after);
+
+    assert!(followed.moved.is_empty());
+    assert_eq!(followed.invalidated.len(), 1);
+    assert_eq!(followed.invalidated[0].reason, InvalidationReason::Scroll);
 }
 
 /// When nothing explains what changed, the 0.1 behaviour is what is left.
@@ -1341,6 +1367,7 @@ async fn a_page_replaced_outright_still_invalidates_everything() {
     .await
     .unwrap();
 
+    let mut listener = daemon.subscribe();
     let mut watcher = ScrollWatcher::new(Arc::clone(&daemon));
     settle(&mut watcher);
 
@@ -1352,6 +1379,15 @@ async fn a_page_replaced_outright_still_invalidates_everything() {
         2,
         "content that changed without moving leaves nowhere honest to put a mark"
     );
+    for event in &invalidated {
+        assert_eq!(
+            event.reason,
+            InvalidationReason::ContentChanged,
+            "nothing scrolled, so the client must not be told it did"
+        );
+        let announced = listener.try_recv().expect("each drop is announced");
+        assert_eq!(announced.event.reason, InvalidationReason::ContentChanged);
+    }
     assert_eq!(daemon.annotation_count(), 0);
 }
 

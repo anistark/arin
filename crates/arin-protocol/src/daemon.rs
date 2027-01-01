@@ -180,11 +180,18 @@ impl Invalidated {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InvalidationReason {
-    /// Content moved under the annotation.
+    /// The content under the annotation scrolled, and the annotation could not go with it.
     ///
-    /// In 0.1 a scroll invalidates every annotation on that display. Later versions
-    /// translate annotations with the scroll and only invalidate when they cannot.
+    /// Marks follow a scroll silently, so this is the exception rather than the rule: the
+    /// content left the display, or the mark was not on the part that moved.
     Scroll,
+    /// What was under the annotation changed, and no movement accounts for it.
+    ///
+    /// A video playing, a tab switched, a window raised over it, or a scroll too far or
+    /// too unclear to follow. Look at the screen again before placing the mark again:
+    /// what it pointed at may not be there, and over content that keeps changing it will
+    /// be dropped again.
+    ContentChanged,
     /// A display was added, removed, or reconfigured.
     DisplayChange,
     /// The owning session ended, or its socket disconnected.
@@ -302,6 +309,10 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<InvalidationReason>(r#""display_change""#).unwrap(),
             InvalidationReason::DisplayChange
+        );
+        assert_eq!(
+            serde_json::from_str::<InvalidationReason>(r#""content_changed""#).unwrap(),
+            InvalidationReason::ContentChanged
         );
     }
 }

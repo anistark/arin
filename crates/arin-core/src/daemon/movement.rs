@@ -176,14 +176,18 @@ impl Daemon {
         };
 
         let mut moving: Vec<Annotation> = Vec::new();
-        let mut doomed: Vec<(AnnotationId, SessionId)> = Vec::new();
+        let mut doomed: Vec<(AnnotationId, SessionId, InvalidationReason)> = Vec::new();
         for annotation in watched {
             let around = neighbourhood(annotation.anchor.screen_rect, info.logical_size);
             tracing::debug!(id = %annotation.id, ?around, "measuring what moved under a mark");
             let Some(shift) = crate::signature::shift_within(before, after, around) else {
                 // Something changed here that no movement explains, so there is nowhere
                 // honest to put this mark. The rest of the display is unaffected.
-                doomed.push((annotation.id.clone(), annotation.session.clone()));
+                doomed.push((
+                    annotation.id.clone(),
+                    annotation.session.clone(),
+                    InvalidationReason::ContentChanged,
+                ));
                 continue;
             };
             let mut candidate = annotation.clone();
@@ -206,7 +210,12 @@ impl Daemon {
                     dy = shift.dy,
                     "the content under a mark is not the content it was put on"
                 );
-                doomed.push((annotation.id.clone(), annotation.session.clone()));
+                let reason = if shift.is_negligible() {
+                    InvalidationReason::ContentChanged
+                } else {
+                    InvalidationReason::Scroll
+                };
+                doomed.push((annotation.id.clone(), annotation.session.clone(), reason));
                 continue;
             }
             if shift.is_negligible() {
@@ -230,7 +239,11 @@ impl Daemon {
                     recognised,
                     "measured a movement but could not follow it"
                 );
-                doomed.push((annotation.id.clone(), annotation.session.clone()));
+                doomed.push((
+                    annotation.id.clone(),
+                    annotation.session.clone(),
+                    InvalidationReason::Scroll,
+                ));
             }
         }
 
@@ -246,7 +259,7 @@ impl Daemon {
                     *slot = annotation.clone();
                 }
             }
-            for (id, _) in &doomed {
+            for (id, ..) in &doomed {
                 state.annotations.remove(id);
             }
         }
@@ -259,18 +272,20 @@ impl Daemon {
                 tracing::warn!(id = %annotation.id, error = %e, "renderer refused a redraw");
             }
         }
-        for (id, _) in &doomed {
+        for (id, ..) in &doomed {
             if let Err(e) = self.renderer.clear(id) {
                 tracing::warn!(%id, error = %e, "renderer refused a clear");
             }
         }
-        self.announce(doomed.clone(), &InvalidationReason::Scroll);
+        for (id, session, reason) in &doomed {
+            self.announce(vec![(id.clone(), session.clone())], reason);
+        }
 
         Followed {
             moved: moving.into_iter().map(|a| a.id).collect(),
             invalidated: doomed
                 .into_iter()
-                .map(|(id, _)| Invalidated::one(id, InvalidationReason::Scroll))
+                .map(|(id, _, reason)| Invalidated::one(id, reason))
                 .collect(),
         }
     }

@@ -63,6 +63,12 @@ is a format.
   `--check` as well.
 - **Arin still never downloads a build or replaces itself.** A dmg, Nix, `cargo install` or
   anything it cannot place changes nothing, prints what to do, and exits non-zero.
+- **Marks no longer jump to the wrong place when something other than a scroll changes the
+  screen.** A tab switch, a window raised over a mark or the Dock moving could carry it
+  hundreds of points away. Arin now drops a mark it cannot place.
+- **A new drop reason, `content_changed`.** Marks over a playing video, a switched tab or a
+  covered window used to be reported as `scroll`. A client that checks for `scroll` to
+  decide whether to draw again should check for both.
 - **MCP drawing tools no longer report failure when they worked.** `annotate`, `highlight`,
   `point_at`, `draw_arrow` and `clear` came back as errors in Claude Code on most calls, with
   the mark on screen. An agent could draw the same mark twice, and lost the id it needed to
@@ -164,6 +170,17 @@ is a format.
 
 ### Fixed
 
+- **A measured movement is checked against the pixels before a mark moves.** The offset came
+  from brightness profiles averaged along each axis, and two unrelated pictures always have
+  some best offset between them. `signature::borne_out` now requires the pixels that changed
+  to correlate at 0.6 or better with where the movement says they went, and no offset three
+  pixels further out to do better. The second part catches a diagonal movement measured on
+  one axis. Measured on rendered pages, photographs and generated video rather than on
+  recorded screens: over four runs of about 1100 scenes, marks carried to the wrong place
+  fell from 441 to 61 and 837 of 844 correctly followed scrolls were kept. Part of #14.
+- **`InvalidationReason::ContentChanged`,** `content_changed` on the wire, for a mark dropped
+  with no movement to explain it. `scroll` now means the content was measured moving. It is
+  additive on the wire, and a match over the enum in Rust needs a new arm.
 - **MCP results always carry `gone`.** `Drawn` and `Cleared` left it out when empty while
   the output schema lists it as required, so a client validating results rejected nearly
   every successful call. They now send an empty list, as `Raised` and `Arrived` already did.

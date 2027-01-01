@@ -46,6 +46,10 @@
 //! one axis can say, [`reconcile`] decides what the two of them say together, and every
 //! rule in both answers the same question: is a shift genuinely the explanation for what
 //! changed, or merely the least bad one?
+//!
+//! Profiles can still agree on an offset nothing moved by, since some offset between two
+//! unrelated pictures is always the best one. So [`borne_out`] has the last word, by
+//! looking for the pixels that changed in the place the shift says they went.
 
 use crate::traits::{Frame, luminance};
 use arin_protocol::LogicalRect;
@@ -130,6 +134,23 @@ const DECISIVE: f64 = 1.02;
 /// done by [`shift_along`] requiring two scorers that fail differently to arrive at the
 /// same place.
 const WORTH_MOVING: f64 = 1.02;
+
+/// How well the pixels that changed must correlate with where a movement says they went.
+///
+/// Chosen on rendered pages, photographs and generated video at the 512 pixel capture the
+/// daemon works from, not on the recorded corpus. Over four runs of about 1100 scenes each,
+/// this and the peak test in [`borne_out`] kept 837 of 844 correctly followed scrolls and cut
+/// marks carried to the wrong place from 441 to 61. Real scrolls mostly score above 0.75,
+/// and unrelated pages rarely reach 0.5.
+const BORNE_OUT: f64 = 0.6;
+
+/// How far to either side of a movement to look for a better one, in pixels.
+///
+/// Just past the single pixel of slack that quantising a scroll to whole pixels needs.
+const PEAK_RADIUS: i32 = 3;
+
+/// Fewest changed pixels a movement can be judged on.
+const FEWEST_CHANGED: usize = 8;
 
 /// How far a movement must carry before it is worth redrawing for, in logical points.
 const NEGLIGIBLE: f64 = 1.0;
@@ -309,10 +330,114 @@ pub fn shift_within(before: &Frame, after: &Frame, region: LogicalRect) -> Optio
     let (bands_down, bands_across) = reconcile(down, across)?;
 
     let Area { x0, y0, x1, y1 } = area;
+    let (wide, high) = (x1 - x0, y1 - y0);
+    let to_whole = |bands: i32, along: usize| {
+        to_logical(bands, along.min(PROFILE_BANDS), along as f64).round() as i32
+    };
+    let moved = (to_whole(bands_across, wide), to_whole(bands_down, high));
+    if moved != (0, 0) && !borne_out(before, after, area, moved) {
+        return None;
+    }
+
     Some(Shift {
-        dx: to_logical(bands_across, (x1 - x0).min(PROFILE_BANDS), region.width),
-        dy: to_logical(bands_down, (y1 - y0).min(PROFILE_BANDS), region.height),
+        dx: to_logical(bands_across, wide.min(PROFILE_BANDS), region.width),
+        dy: to_logical(bands_down, high.min(PROFILE_BANDS), region.height),
     })
+}
+
+/// Whether the pixels of a region went where a movement says they did.
+///
+/// The profiles that propose a movement average the region down to a few hundred numbers
+/// per axis, and measure each axis without knowing what the other said. This checks the
+/// two together against the pixels themselves, and only against the ones that changed: the
+/// daemon's own ink and everything else that stayed put say nothing about a movement and
+/// would dilute one that is wrong.
+///
+/// Two things have to hold:
+///
+/// 1. The changed pixels correlate with what is at their destination. A tab switch or a
+///    window raised over the region offers a best offset like anything else does, and
+///    nothing of the old content is there.
+/// 2. No offset a little further out does better. Soft content resembles itself from some
+///    way off, so a wrong answer near the truth can correlate well, but only the truth is
+///    a peak. This is what catches a diagonal movement measured on one axis.
+fn borne_out(before: &Frame, after: &Frame, area: Area, (dx, dy): (i32, i32)) -> bool {
+    let changed: Vec<(i32, i32, u8)> = (area.y0..area.y1)
+        .flat_map(|y| (area.x0..area.x1).map(move |x| (x as i32, y as i32)))
+        .filter_map(|(x, y)| {
+            let was = brightness(before, x, y)?;
+            let now = brightness(after, x, y)?;
+            let moved = (i16::from(was) - i16::from(now)).abs() > SAMPLE_TOLERANCE;
+            moved.then_some((x, y, was))
+        })
+        .collect();
+
+    let best_of = |offsets: [i32; 3]| {
+        offsets
+            .iter()
+            .flat_map(|oy| offsets.iter().map(move |ox| (*ox, *oy)))
+            .filter_map(|(ox, oy)| correlation(&changed, after, dx + ox, dy + oy))
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let here = best_of([-1, 0, 1]);
+    // The centre of this one is already counted above, so it can only tie.
+    let around = best_of([-PEAK_RADIUS, 0, PEAK_RADIUS]);
+
+    // A tie is allowed: content uniform along one axis looks the same wherever it sits on
+    // that axis. The slack only absorbs rounding between two sums over the same values.
+    let held = here >= BORNE_OUT && around <= here + 1e-6;
+    tracing::debug!(
+        dx,
+        dy,
+        here,
+        around,
+        held,
+        "checked a movement against the pixels"
+    );
+    held
+}
+
+/// Correlation of pixels from an earlier frame with a later one, moved by an offset.
+///
+/// Correlation rather than a difference, so that faint text and stark text are held to the
+/// same bar. `None` when more than half of them would land off the frame, or when either
+/// side is flat and there is nothing to correlate.
+fn correlation(pixels: &[(i32, i32, u8)], after: &Frame, dx: i32, dy: i32) -> Option<f64> {
+    let (mut n, mut was_sum, mut now_sum) = (0u64, 0u64, 0u64);
+    let (mut was_squares, mut now_squares, mut products) = (0u64, 0u64, 0u64);
+    for &(x, y, was) in pixels {
+        let Some(now) = brightness(after, x + dx, y + dy) else {
+            continue;
+        };
+        let (was, now) = (u64::from(was), u64::from(now));
+        n += 1;
+        was_sum += was;
+        now_sum += now;
+        was_squares += was * was;
+        now_squares += now * now;
+        products += was * now;
+    }
+    if (n as usize) < FEWEST_CHANGED || (n as usize) * 2 < pixels.len() {
+        return None;
+    }
+
+    let n = n as f64;
+    let (was_mean, now_mean) = (was_sum as f64 / n, now_sum as f64 / n);
+    let covariance = products as f64 / n - was_mean * now_mean;
+    let was_variance = was_squares as f64 / n - was_mean * was_mean;
+    let now_variance = now_squares as f64 / n - now_mean * now_mean;
+    let scale = (was_variance * now_variance).sqrt();
+    (scale > f64::EPSILON).then(|| covariance / scale)
+}
+
+/// Brightness of one pixel, or `None` off the frame.
+fn brightness(frame: &Frame, x: i32, y: i32) -> Option<u8> {
+    let (x, y) = (usize::try_from(x).ok()?, usize::try_from(y).ok()?);
+    if x >= frame.width as usize || y >= frame.height as usize {
+        return None;
+    }
+    let idx = (y * frame.width as usize + x) * 4;
+    frame.pixels.get(idx..idx + 4).map(luminance)
 }
 
 /// A rectangle of a frame, in that frame's own pixels.
@@ -940,6 +1065,89 @@ pub(crate) mod tests {
             shift.is_negligible(),
             "a split region must not commit to one side, got {shift:?}"
         );
+    }
+
+    /// Content with structure in both axes at a scale a downscaled capture keeps.
+    fn mottled(edition: i32, offset: (i32, i32)) -> Vec<u8> {
+        let (width, height) = (512usize, 320usize);
+        let mut pixels = vec![255u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let cell = (
+                    (x as i32 + offset.0).div_euclid(5),
+                    (y as i32 + offset.1).div_euclid(4),
+                );
+                let v = noise(cell.0 * 131 + cell.1 * 7919 + edition * 104_729);
+                let idx = (y * width + x) * 4;
+                pixels[idx..idx + 3].fill(v);
+            }
+        }
+        pixels
+    }
+
+    /// Two unrelated pages always have some least bad offset between them, and the profiles
+    /// alone name one often enough to matter: a tab switch carried marks hundreds of points.
+    #[test]
+    fn unrelated_content_is_never_a_movement() {
+        let region = LogicalRect::new(120.0, 80.0, 200.0, 140.0);
+        for edition in 0..40 {
+            let before = frame(mottled(edition, (0, 0)), 512, 320);
+            let after = frame(mottled(edition + 1000, (0, 0)), 512, 320);
+            let shift = shift_within(&before, &after, region);
+            assert!(
+                shift.is_none_or(|s| s.is_negligible()),
+                "edition {edition} was carried by {shift:?} onto a different page"
+            );
+        }
+    }
+
+    #[test]
+    fn a_movement_the_pixels_bear_out_is_followed() {
+        let before = frame(mottled(1, (0, 0)), 512, 320);
+        let after = frame(mottled(1, (0, 24)), 512, 320);
+        let region = LogicalRect::new(120.0, 80.0, 200.0, 140.0);
+        let shift = shift_within(&before, &after, region).expect("a plain scroll");
+        assert!(
+            (shift.dy + 24.0).abs() <= 1.0 && shift.dx.abs() <= 1.0,
+            "expected about 24 points up, got {shift:?}"
+        );
+    }
+
+    /// Half an answer is a wrong answer. Content that moved diagonally and was measured on
+    /// one axis alone lands beside its content, and scores better a little further over.
+    #[test]
+    fn an_offset_that_is_not_a_peak_is_refused() {
+        let before = frame(smooth((0, 0)), 512, 320);
+        let after = frame(smooth((9, 24)), 512, 320);
+        let area = Area {
+            x0: 120,
+            y0: 80,
+            x1: 320,
+            y1: 220,
+        };
+        assert!(borne_out(&before, &after, area, (-9, -24)));
+        assert!(
+            !borne_out(&before, &after, area, (0, -24)),
+            "the sideways half of the movement is missing"
+        );
+    }
+
+    /// Soft gradients, which correlate with themselves well away from the right offset.
+    fn smooth(offset: (i32, i32)) -> Vec<u8> {
+        let (width, height) = (512usize, 320usize);
+        let mut pixels = vec![255u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let (u, v) = (
+                    f64::from(x as i32 + offset.0),
+                    f64::from(y as i32 + offset.1),
+                );
+                let wave = (u / 17.0).sin() + (v / 23.0).cos() + ((u + v) / 31.0).sin();
+                let idx = (y * width + x) * 4;
+                pixels[idx..idx + 3].fill((128.0 + wave * 40.0) as u8);
+            }
+        }
+        pixels
     }
 
     #[test]

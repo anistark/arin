@@ -167,9 +167,9 @@ pub struct Drawn {
     /// Marks of yours that went away since your last call, and why.
     ///
     /// Empty almost always. A non-empty list means the screen moved on without you: the
-    /// user scrolled, a time to live ran out, they cleared the overlay themselves, or
-    /// Arin restarted and took every mark with it. Anything you were relying on being
-    /// visible is not.
+    /// user scrolled, what was under the mark changed, a time to live ran out, they
+    /// cleared the overlay themselves, or Arin restarted and took every mark with it.
+    /// Anything you were relying on being visible is not.
     pub gone: Vec<Gone>,
 }
 
@@ -178,7 +178,11 @@ pub struct Drawn {
 pub struct Gone {
     /// The annotation that went away, if it was a single one.
     pub annotation_id: Option<String>,
-    /// Why: `scroll`, `ttl`, `cleared`, `display_change`, or `session_end`.
+    /// Why: `scroll`, `content_changed`, `ttl`, `cleared`, `display_change`, or
+    /// `session_end`.
+    ///
+    /// `content_changed` means what was under the mark is different now: a video, a tab
+    /// switch, a window in front of it. Look at the screen again before drawing it again.
     pub reason: String,
 }
 
@@ -1314,6 +1318,10 @@ mod tests {
             "display_change"
         );
         assert_eq!(reason_name(&InvalidationReason::SessionEnd), "session_end");
+        assert_eq!(
+            reason_name(&InvalidationReason::ContentChanged),
+            "content_changed"
+        );
         assert_eq!(
             reason_name(&InvalidationReason::Unknown("occluded".into())),
             "occluded",
