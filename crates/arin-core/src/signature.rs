@@ -664,7 +664,7 @@ fn correlation(pixels: &[Changed], after: &Frame, (dx, dy): (i32, i32)) -> Optio
     let was_variance = was_squares as f64 / n - was_mean * was_mean;
     let now_variance = now_squares as f64 / n - now_mean * now_mean;
     let scale = (was_variance * now_variance).sqrt();
-    (scale > f64::EPSILON).then(|| covariance / scale)
+    (scale > f64::EPSILON).then_some(covariance / scale)
 }
 
 /// Brightness of one pixel, or `None` off the frame.
